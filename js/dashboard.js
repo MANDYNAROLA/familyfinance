@@ -3,7 +3,7 @@ import {
   getAuth, signOut, onAuthStateChanged
 } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
 import {
-  getDatabase, ref, set, get, push, onValue, update, remove, serverTimestamp
+  getDatabase, ref, set, get, push, onValue, update, remove, query, orderByChild, equalTo
 } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
 import { T, LANGUAGES, CURRENCIES } from "./i18n.js";
 
@@ -29,6 +29,8 @@ let userData = null;
 let familyData = null;
 let familyMembers = {};
 let allTransactions = [];
+let sharedTx = [];
+let privateTx = [];
 let familyGoals = [];
 let familyAlerts = [];
 let currentTxType = 'expense';
@@ -129,7 +131,7 @@ async function initApp() {
   }, showLoadError);
 
   // Listen to members
-  onValue(ref(db, 'users'), snap => {
+  onValue(query(ref(db, 'users'), orderByChild('familyId'), equalTo(userData.familyId)), snap => {
     familyMembers = {};
     snap.forEach(child => {
       const u = child.val();
@@ -140,18 +142,20 @@ async function initApp() {
 
   // Listen to transactions (family + private)
   onValue(ref(db, `transactions/${userData.familyId}`), snap => {
-    allTransactions = [];
+    sharedTx = [];
     snap.forEach(child => {
       const tx = child.val();
-      // Show family transactions + user's own private ones
-      if (tx.visibility === 'family' || tx.userId === currentUser.uid) {
-        allTransactions.push({ id: child.key, ...tx });
-      }
+      if (tx.visibility === 'family') sharedTx.push({ id: child.key, ...tx });
+      else if (tx.userId === currentUser.uid) movePrivateTransaction(child.key, tx);
     });
-    allTransactions.sort((a,b) => b.createdAt - a.createdAt);
-    renderOverview();
-    renderTransactions();
-    renderMembers();
+    refreshTransactions();
+  }, showLoadError);
+
+  // Private transactions are stored where only their owner can read them
+  onValue(ref(db, `privateTransactions/${currentUser.uid}`), snap => {
+    privateTx = [];
+    snap.forEach(child => { privateTx.push({ id: child.key, ...child.val() }); });
+    refreshTransactions();
   }, showLoadError);
 
   // Listen to goals
@@ -172,6 +176,24 @@ async function initApp() {
     badge.style.display = unreadAlerts > 0 ? 'inline-block' : 'none';
     renderAlerts();
   }, showLoadError);
+}
+
+function refreshTransactions() {
+  allTransactions = [...sharedTx, ...privateTx].sort((a,b) => b.createdAt - a.createdAt);
+  renderOverview();
+  renderTransactions();
+  renderMembers();
+}
+
+// Older versions kept private transactions with the family's shared ones. Copy first, then remove.
+const movingTx = new Set();
+async function movePrivateTransaction(id, tx) {
+  if (movingTx.has(id)) return;
+  movingTx.add(id);
+  try {
+    await set(ref(db, `privateTransactions/${currentUser.uid}/${id}`), tx);
+    await remove(ref(db, `transactions/${userData.familyId}/${id}`));
+  } catch (e) { console.error('Could not move a private transaction:', e); }
 }
 
 // Redraw everything that depends on language, currency or member names
@@ -450,7 +472,7 @@ window.submitTransaction = async () => {
   const visibility = document.getElementById('tx-visibility').value;
   if (!desc || !amount || amount <= 0) return alert('Please fill in all fields.');
 
-  const txRef = push(ref(db, `transactions/${userData.familyId}`));
+  const txRef = push(ref(db, visibility === 'family' ? `transactions/${userData.familyId}` : `privateTransactions/${currentUser.uid}`));
   const tx = { description: desc, amount, type: currentTxType, category, visibility, userId: currentUser.uid, userName: userData.name, createdAt: Date.now() };
   await set(txRef, tx);
 
@@ -471,6 +493,10 @@ window.submitTransaction = async () => {
 // ── DELETE TRANSACTION ───────────────────────────────────────
 window.deleteTransaction = async (id) => {
   if (!confirm('Delete this transaction?')) return;
+  if (privateTx.some(t => t.id === id)) {
+    await remove(ref(db, `privateTransactions/${currentUser.uid}/${id}`));
+    return;
+  }
   if (userData.role === 'child') return alert('Children cannot delete transactions.');
   if (userData.role === 'viewer') return alert('Viewers cannot delete transactions.');
   await remove(ref(db, `transactions/${userData.familyId}/${id}`));
