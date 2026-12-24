@@ -58,6 +58,20 @@ const AVATAR_COLORS = ['#1a56db','#7c3aed','#16a34a','#d97706','#dc2626','#0891b
 function avatarColor(uid) { return AVATAR_COLORS[uid.charCodeAt(0) % AVATAR_COLORS.length]; }
 function initials(name) { return name ? name.split(' ').map(w=>w[0]).join('').slice(0,2).toUpperCase() : '?'; }
 function fmt(n) { return currentCurrency.symbol + Number(n||0).toLocaleString('en-US',{minimumFractionDigits:0,maximumFractionDigits:0}); }
+function esc(v) { return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function isThisMonth(ts) { const d = new Date(ts), n = new Date(); return d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth(); }
+function showLoadError(e) {
+  console.error('FamilyFinance could not load data:', e);
+  let bar = document.getElementById('load-error');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'load-error';
+    bar.setAttribute('role', 'alert');
+    bar.style.cssText = 'padding:10px 16px;background:#fee2e2;color:#991b1b;font-size:13px;text-align:center';
+    document.querySelector('.main').prepend(bar);
+  }
+  bar.textContent = 'Could not load your data. Check your connection, then refresh. If it keeps happening, the database may be refusing access.';
+}
 function timeAgo(ts) {
   const diff = Date.now() - ts;
   if (diff < 60000) return 'just now';
@@ -70,10 +84,12 @@ function timeAgo(ts) {
 onAuthStateChanged(auth, async (user) => {
   if (!user) { window.location.href = 'index.html'; return; }
   currentUser = user;
-  const snap = await get(ref(db, `users/${user.uid}`));
-  if (!snap.exists()) { window.location.href = 'index.html'; return; }
-  userData = snap.val();
-  initApp();
+  try {
+    const snap = await get(ref(db, `users/${user.uid}`));
+    if (!snap.exists()) { window.location.href = 'index.html'; return; }
+    userData = snap.val();
+    await initApp();
+  } catch (e) { showLoadError(e); }
 });
 
 async function initApp() {
@@ -99,6 +115,9 @@ async function initApp() {
     document.getElementById('add-tx-btn').style.display = 'inline-flex';
   }
 
+  // Only admins and parents can create goals
+  if (!['admin','parent'].includes(userData.role)) document.getElementById('new-goal-btn').style.display = 'none';
+
   // Load user preferences (theme, language, currency)
   await loadPreferences();
   onValue(ref(db, `families/${userData.familyId}`), snap => {
@@ -106,7 +125,8 @@ async function initApp() {
     document.getElementById('sb-family-name').textContent = familyData?.name || 'My Family';
     document.getElementById('modal-invite-code').textContent = familyData?.inviteCode || '—';
     renderInviteDisplay();
-  });
+    fillFamilySettings();
+  }, showLoadError);
 
   // Listen to members
   onValue(ref(db, 'users'), snap => {
@@ -115,9 +135,8 @@ async function initApp() {
       const u = child.val();
       if (u.familyId === userData.familyId) familyMembers[child.key] = u;
     });
-    renderMembers();
-    renderSettingsMembers();
-  });
+    renderAll();
+  }, showLoadError);
 
   // Listen to transactions (family + private)
   onValue(ref(db, `transactions/${userData.familyId}`), snap => {
@@ -132,14 +151,15 @@ async function initApp() {
     allTransactions.sort((a,b) => b.createdAt - a.createdAt);
     renderOverview();
     renderTransactions();
-  });
+    renderMembers();
+  }, showLoadError);
 
   // Listen to goals
   onValue(ref(db, `goals/${userData.familyId}`), snap => {
     familyGoals = [];
     snap.forEach(child => familyGoals.push({ id: child.key, ...child.val() }));
     renderGoals();
-  });
+  }, showLoadError);
 
   // Listen to alerts
   onValue(ref(db, `alerts/${userData.familyId}`), snap => {
@@ -151,7 +171,24 @@ async function initApp() {
     badge.textContent = unreadAlerts;
     badge.style.display = unreadAlerts > 0 ? 'inline-block' : 'none';
     renderAlerts();
-  });
+  }, showLoadError);
+}
+
+// Redraw everything that depends on language, currency or member names
+function renderAll() {
+  renderOverview();
+  renderTransactions();
+  renderGoals();
+  renderMembers();
+  renderSettingsMembers();
+  renderAlerts();
+}
+
+function fillFamilySettings() {
+  const name = document.getElementById('settings-family-name');
+  const budget = document.getElementById('settings-budget');
+  if (document.activeElement !== name) name.value = familyData?.name || '';
+  if (document.activeElement !== budget) budget.value = familyData?.budget || '';
 }
 
 // ── NAVIGATION ───────────────────────────────────────────────
@@ -163,11 +200,12 @@ window.navTo = (page) => {
   document.querySelector(`[onclick="navTo('${page}')"]`).classList.add('active');
   document.getElementById('topbar-title').textContent = PAGE_TITLES[page];
   document.getElementById('sidebar').classList.remove('open');
+  if (page === 'superadmin') refreshAdminData();
 };
 
 // ── RENDER OVERVIEW ──────────────────────────────────────────
 function renderOverview() {
-  const family = allTransactions.filter(t => t.visibility === 'family');
+  const family = allTransactions.filter(t => t.visibility === 'family' && isThisMonth(t.createdAt));
   const income = family.filter(t=>t.type==='income').reduce((s,t)=>s+t.amount,0);
   const expenses = family.filter(t=>t.type==='expense').reduce((s,t)=>s+t.amount,0);
   const savings = income - expenses;
@@ -206,16 +244,17 @@ function renderDonutChart(txs) {
   txs.filter(t=>t.type==='expense').forEach(t => { const cat = t.category||'📦 Other'; cats[cat]=(cats[cat]||0)+t.amount; });
   const labels = Object.keys(cats);
   const data = Object.values(cats);
+  if (donutChart) { donutChart.destroy(); donutChart = null; }
+  document.getElementById('donut-legend').innerHTML = '';
   if (!labels.length) return;
   const colors = labels.map(l => CAT_COLORS[l]||'#888');
-  if (donutChart) donutChart.destroy();
   donutChart = new Chart(document.getElementById('donutChart'), {
     type: 'doughnut',
     data: { labels, datasets: [{ data, backgroundColor: colors, borderWidth: 0 }] },
     options: { responsive: true, maintainAspectRatio: false, cutout:'65%', plugins: { legend:{display:false}, tooltip:{ callbacks:{ label: ctx=>`${ctx.label}: ${fmt(ctx.raw)}` } } } }
   });
   document.getElementById('donut-legend').innerHTML = labels.slice(0,4).map((l,i)=>
-    `<span><span class="legend-dot" style="background:${colors[i]}"></span>${l.split(' ')[1]||l}</span>`
+    `<span><span class="legend-dot" style="background:${colors[i]}"></span>${esc(l.split(' ').slice(1).join(' ')||l)}</span>`
   ).join('');
 }
 
@@ -252,10 +291,10 @@ function txRow(tx, showDelete) {
   const member = familyMembers[tx.userId];
   const isIncome = tx.type === 'income';
   return `<div class="tx-item">
-    <div class="tx-dot" style="background:${isIncome?'#dcfce7':'#fee2e2'}">${tx.category?.split(' ')[0]||'💰'}</div>
+    <div class="tx-dot" style="background:${isIncome?'#dcfce7':'#fee2e2'}">${esc(tx.category?.split(' ')[0])||'💰'}</div>
     <div class="tx-info">
-      <div class="tx-name">${tx.description}</div>
-      <div class="tx-meta">${tx.category?.split(' ').slice(1).join(' ')||'Other'} · ${member?.name||'Unknown'} · ${timeAgo(tx.createdAt)}</div>
+      <div class="tx-name">${esc(tx.description)}</div>
+      <div class="tx-meta">${esc(tx.category?.split(' ').slice(1).join(' ')||'Other')} · ${esc(member?.name||tx.userName||'Unknown')} · ${timeAgo(tx.createdAt)}</div>
     </div>
     <div style="display:flex;align-items:center;gap:8px">
       <span class="tx-amount ${isIncome?'text-green':'text-red'}">${isIncome?'+':'-'}${fmt(tx.amount)}</span>
@@ -276,12 +315,12 @@ function renderGoals() {
         return `<div class="goal-card">
           <div class="goal-header">
             <div>
-              <div class="goal-name">${g.name} ${pct>=100?'✅':''}</div>
+              <div class="goal-name">${esc(g.name)} ${pct>=100?'✅':''}</div>
               <div style="font-size:12px;color:#6b7280;margin-top:2px">${g.type==='family'?'👨‍👩‍👧 Family goal':'👤 Personal'}</div>
             </div>
             <div style="display:flex;gap:6px;align-items:center">
               <span style="font-size:13px;font-weight:600;color:${color}">${pct}%</span>
-              ${canEdit && pct<100 ? `<button class="goal-contrib-btn" onclick="openContribute('${g.id}','${g.name}')">+ Contribute</button>` : ''}
+              ${canEdit && pct<100 ? `<button class="goal-contrib-btn" onclick="openContribute('${g.id}')">+ Contribute</button>` : ''}
               ${['admin','parent'].includes(userData.role) ? `<button class="icon-btn" onclick="deleteGoal('${g.id}')" title="Delete">🗑</button>` : ''}
             </div>
           </div>
@@ -291,7 +330,7 @@ function renderGoals() {
             <span>of ${fmt(g.target)}</span>
           </div>
           ${contribs.length > 0 ? `<div style="margin-top:8px;font-size:12px;color:#6b7280">
-            ${contribs.slice(-3).map(c=>`<span style="margin-right:8px">${c.name}: ${fmt(c.amount)}</span>`).join('')}
+            ${contribs.slice(-3).map(c=>`<span style="margin-right:8px">${esc(c.name)}: ${fmt(c.amount)}</span>`).join('')}
           </div>` : ''}
         </div>`;
       }).join('');
@@ -306,10 +345,10 @@ function renderMembers() {
     return `<div class="member-item">
       <div class="member-avatar" style="background:${avatarColor(uid)}22;color:${avatarColor(uid)}">${initials(m.name)}</div>
       <div class="member-info">
-        <div class="member-name">${m.name}${uid===currentUser.uid?' (you)':''}
+        <div class="member-name">${esc(m.name)}${uid===currentUser.uid?' (you)':''}
           <span class="member-role-badge ${ROLE_COLORS[m.role]||'badge-viewer'}">${m.role}</span>
         </div>
-        <div class="member-stats">${m.email} · ${txCount} transactions</div>
+        <div class="member-stats">${esc(m.email)} · ${txCount} transactions</div>
       </div>
     </div>`;
   }).join('') || '<div class="empty-state">No members yet</div>';
@@ -324,11 +363,11 @@ function renderSettingsMembers() {
       <div class="member-item">
         <div class="member-avatar" style="background:${avatarColor(uid)}22;color:${avatarColor(uid)}">${initials(m.name)}</div>
         <div class="member-info">
-          <div class="member-name">${m.name}
+          <div class="member-name">${esc(m.name)}
             <span class="member-role-badge ${ROLE_COLORS[m.role]||'badge-viewer'}">${m.role}</span>
           </div>
         </div>
-        ${userData.role==='admin' ? `<button class="btn btn-ghost" style="font-size:12px" onclick="openRoleModal('${uid}','${m.name}')">Change role</button>` : ''}
+        ${userData.role==='admin' ? `<button class="btn btn-ghost" style="font-size:12px" onclick="openRoleModal('${uid}')">Change role</button>` : ''}
       </div>`
     ).join('') || '<div style="font-size:13px;color:#9ca3af;padding:1rem 0">No other members yet</div>';
 }
@@ -342,7 +381,7 @@ function renderAlerts() {
         return `<div class="alert-item ${isUnread?'alert-unread':''}">
           <div class="alert-dot" style="background:${isUnread?'#1a56db':'#d1d5db'}"></div>
           <div>
-            <div class="alert-text">${a.message}</div>
+            <div class="alert-text">${esc(a.message)}</div>
             <div class="alert-time">${timeAgo(a.createdAt)}</div>
           </div>
         </div>`;
@@ -387,14 +426,16 @@ window.setTxType = (type) => {
   document.getElementById('type-income').className = `type-btn ${type==='income'?'active-income':''}`;
 };
 
-window.openContribute = (goalId, goalName) => {
+window.openContribute = (goalId) => {
+  const goalName = familyGoals.find(g => g.id === goalId)?.name || '';
   contributeGoalId = goalId;
   document.getElementById('contribute-goal-name').textContent = `Contributing to: ${goalName}`;
   document.getElementById('contribute-amount').value = '';
   openModal('contribute');
 };
 
-window.openRoleModal = (uid, name) => {
+window.openRoleModal = (uid) => {
+  const name = familyMembers[uid]?.name || '';
   changeRoleMemberId = uid;
   document.getElementById('change-role-name').textContent = `Change role for: ${name}`;
   openModal('role');
@@ -493,27 +534,16 @@ window.saveSettings = async () => {
 };
 
 // ── SUPER ADMIN ───────────────────────────────────────────────
-const SUPER_ADMIN_PASS = "manthan@admin2026"; // Change this!
+// Hiding this page is only cosmetic. The database rules must enforce who can read everyone's data.
 const SUPER_ADMIN_EMAIL = "nmanthan670@gmail.com";
-let saUnlocked = false;
 let allUsersData = {};
 let allFamiliesData = {};
 let allTxData = {};
 let saGrowthChart, saTxChart;
 
-window.checkAdminPass = () => {
-  const pass = document.getElementById('sa-password').value;
-  if (pass === SUPER_ADMIN_PASS) {
-    saUnlocked = true;
-    document.getElementById('sa-gate').style.display = 'none';
-    document.getElementById('sa-content').style.display = 'block';
-    loadAdminData();
-  } else {
-    document.getElementById('sa-error').style.display = 'block';
-  }
+window.refreshAdminData = () => {
+  if (currentUser?.email === SUPER_ADMIN_EMAIL) loadAdminData().catch(showLoadError);
 };
-
-window.refreshAdminData = () => { if (saUnlocked) loadAdminData(); };
 
 async function loadAdminData() {
   // Load ALL users
@@ -618,7 +648,7 @@ function renderAdminFamilies() {
     return `<div class="tx-item" onclick="showFamilyDetail('${fid}')" style="cursor:pointer;border-radius:8px;padding:10px;margin:-2px;transition:background 0.15s" onmouseover="this.style.background='var(--bg)'" onmouseout="this.style.background=''">
       <div class="tx-dot" style="background:var(--blue-light);font-size:14px">👨‍👩‍👧</div>
       <div class="tx-info">
-        <div class="tx-name">${f.name||'Unnamed'}</div>
+        <div class="tx-name">${esc(f.name||'Unnamed')}</div>
         <div class="tx-meta">${members} members · ${txCount} tx · Code: ${f.inviteCode||'—'}</div>
       </div>
       <div style="text-align:right;font-size:12px">
@@ -641,8 +671,8 @@ function renderAdminActiveMembers() {
     return `<div class="tx-item">
       <div class="member-avatar" style="width:36px;height:36px;background:${avatarColor(uid)}22;color:${avatarColor(uid)};font-size:12px">${initials(u.name)}</div>
       <div class="tx-info">
-        <div class="tx-name">${u.name} <span class="member-role-badge ${ROLE_COLORS[u.role]||''}">${u.role}</span></div>
-        <div class="tx-meta">${fam?.name||'—'} · ${count} transactions</div>
+        <div class="tx-name">${esc(u.name)} <span class="member-role-badge ${ROLE_COLORS[u.role]||''}">${u.role}</span></div>
+        <div class="tx-meta">${esc(fam?.name)||'—'} · ${count} transactions</div>
       </div>
       <span style="font-size:13px;font-weight:600;color:#1a56db">${count} tx</span>
     </div>`;
@@ -672,12 +702,12 @@ function buildUsersTable(entries) {
       <td style="padding:9px 10px">
         <div style="display:flex;align-items:center;gap:8px">
           <div style="width:28px;height:28px;border-radius:50%;background:${avatarColor(uid)}22;color:${avatarColor(uid)};display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:600">${initials(u.name)}</div>
-          ${u.name||'—'}
+          ${esc(u.name)||'—'}
         </div>
       </td>
-      <td style="padding:9px 10px;color:#6b7280">${u.email||'—'}</td>
+      <td style="padding:9px 10px;color:#6b7280">${esc(u.email)||'—'}</td>
       <td style="padding:9px 10px"><span class="member-role-badge ${ROLE_COLORS[u.role]||''}">${u.role||'—'}</span></td>
-      <td style="padding:9px 10px;color:#6b7280">${fam?.name||'—'}</td>
+      <td style="padding:9px 10px;color:#6b7280">${esc(fam?.name)||'—'}</td>
       <td style="padding:9px 10px;color:#6b7280">${joined}</td>
       <td style="padding:9px 10px;font-weight:500;color:#1a56db">${txCount}</td>
     </tr>`;
@@ -696,8 +726,8 @@ function renderAdminAllTx() {
     return `<div class="tx-item">
       <div class="tx-dot" style="background:${isIncome?'#dcfce7':'#fee2e2'}">${t.category?.split(' ')[0]||'💰'}</div>
       <div class="tx-info">
-        <div class="tx-name">${t.description}</div>
-        <div class="tx-meta">${u?.name||'Unknown'} · ${fam?.name||'—'} · ${timeAgo(t.createdAt)}</div>
+        <div class="tx-name">${esc(t.description)}</div>
+        <div class="tx-meta">${esc(u?.name||'Unknown')} · ${esc(fam?.name)||'—'} · ${timeAgo(t.createdAt)}</div>
       </div>
       <span class="tx-amount ${isIncome?'text-green':'text-red'}">${isIncome?'+':'-'}${fmt(t.amount)}</span>
     </div>`;
@@ -749,8 +779,7 @@ window.setLanguage = (lang, save = true) => {
     if (tr[key]) el.textContent = tr[key];
   });
   document.documentElement.dir = LANGUAGES[lang]?.dir || 'ltr';
-  const sel = document.getElementById('lang-select');
-  if (sel) sel.value = lang;
+  ['lang-select', 'topbar-lang'].forEach(id => { document.getElementById(id).value = lang; });
   if (save) savePreferences();
   renderAll();
 };
@@ -758,25 +787,22 @@ window.setLanguage = (lang, save = true) => {
 function t(key) { return (T[currentLang] || T.en)[key] || T.en[key] || key; }
 
 function populateLangSelect() {
-  const sel = document.getElementById('lang-select');
-  if (!sel) return;
-  sel.innerHTML = Object.entries(LANGUAGES).map(([code, l]) =>
+  const html = Object.entries(LANGUAGES).map(([code, l]) =>
     `<option value="${code}" ${code===currentLang?'selected':''}>${l.flag} ${l.name}</option>`).join('');
+  ['lang-select', 'topbar-lang'].forEach(id => { document.getElementById(id).innerHTML = html; });
 }
 
 function populateCurrencySelect() {
-  const sel = document.getElementById('currency-select');
-  if (!sel) return;
-  sel.innerHTML = CURRENCIES.map(c =>
+  const html = CURRENCIES.map(c =>
     `<option value="${c.code}" ${c.code===currentCurrency.code?'selected':''}>${c.symbol} ${c.code} — ${c.name}</option>`).join('');
+  ['currency-select', 'topbar-currency'].forEach(id => { document.getElementById(id).innerHTML = html; });
 }
 
 // ── CURRENCY ──────────────────────────────────────────────────
 window.setCurrency = (code, save = true) => {
   const c = CURRENCIES.find(x => x.code === code);
   if (c) currentCurrency = c;
-  const sel = document.getElementById('currency-select');
-  if (sel) sel.value = code;
+  ['currency-select', 'topbar-currency'].forEach(id => { document.getElementById(id).value = code; });
   if (save) savePreferences();
   renderAll();
 };
@@ -790,7 +816,7 @@ function allCategories() {
 function populateCategorySelect() {
   const sel = document.getElementById('tx-cat');
   if (!sel) return;
-  sel.innerHTML = allCategories().map(c => `<option>${c}</option>`).join('');
+  sel.innerHTML = allCategories().map(c => `<option>${esc(c)}</option>`).join('');
 }
 
 window.addCustomCategory = async () => {
@@ -818,7 +844,7 @@ function renderCustomCats() {
   el.innerHTML = customCategories.length === 0
     ? `<div style="font-size:13px;color:var(--text-muted);padding:8px 0">No custom categories yet</div>`
     : customCategories.map((c, i) => `
-        <span class="cat-tag">${c.icon} ${c.name}
+        <span class="cat-tag">${esc(c.icon)} ${esc(c.name)}
           <span class="cat-tag-remove" onclick="removeCustomCategory(${i})">×</span>
         </span>`).join('');
 }
@@ -833,7 +859,7 @@ window.showFamilyDetail = (familyId) => {
 
   const html = `
     <div style="margin-bottom:12px">
-      <div style="font-size:16px;font-weight:600;margin-bottom:4px">👨‍👩‍👧 ${fam?.name||'Family'}</div>
+      <div style="font-size:16px;font-weight:600;margin-bottom:4px">👨‍👩‍👧 ${esc(fam?.name||'Family')}</div>
       <div style="font-size:12px;color:var(--text-muted)">Invite code: ${fam?.inviteCode||'—'}</div>
     </div>
     <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:12px">
@@ -854,7 +880,7 @@ window.showFamilyDetail = (familyId) => {
     ${members.map(([uid,m])=>`
       <div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--border)">
         <div style="width:28px;height:28px;border-radius:50%;background:${avatarColor(uid)}22;color:${avatarColor(uid)};display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:600">${initials(m.name)}</div>
-        <span style="font-size:13px;flex:1">${m.name}</span>
+        <span style="font-size:13px;flex:1">${esc(m.name)}</span>
         <span class="member-role-badge ${ROLE_COLORS[m.role]||''}">${m.role}</span>
       </div>`).join('')}
     <div style="font-size:12px;font-weight:500;color:var(--text-muted);margin:12px 0 6px">RECENT TRANSACTIONS</div>
@@ -862,8 +888,8 @@ window.showFamilyDetail = (familyId) => {
       const u = allUsersData[tx.userId];
       return `<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--border);font-size:13px">
         <div>
-          <div style="font-weight:500">${tx.description}</div>
-          <div style="font-size:11px;color:var(--text-muted)">${u?.name||'?'} · ${timeAgo(tx.createdAt)}</div>
+          <div style="font-weight:500">${esc(tx.description)}</div>
+          <div style="font-size:11px;color:var(--text-muted)">${esc(u?.name||'?')} · ${timeAgo(tx.createdAt)}</div>
         </div>
         <span style="font-weight:600;color:${tx.type==='income'?'var(--green)':'var(--red)'}">${tx.type==='income'?'+':'-'}${fmt(tx.amount)}</span>
       </div>`;
