@@ -101,7 +101,7 @@
     <div class="page" id="page-goals">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem">
         <div style="font-size:16px;font-weight:500" data-t="savingsGoals">Savings Goals</div>
-        <button class="btn btn-primary" onclick="openModal('goal')" data-t="newGoal">+ New Goal</button>
+        <button class="btn btn-primary" id="new-goal-btn" onclick="openModal('goal')" data-t="newGoal">+ New Goal</button>
       </div>
       <div id="goals-list"></div>
     </div>
@@ -131,19 +131,7 @@
 
     <!-- SUPER ADMIN PAGE -->
     <div class="page" id="page-superadmin">
-      <div id="sa-gate">
-        <div style="max-width:380px;margin:4rem auto">
-          <div class="card" style="text-align:center;padding:2.5rem">
-            <div style="font-size:40px;margin-bottom:1rem">🛡️</div>
-            <div style="font-size:20px;font-weight:600;margin-bottom:6px">Super Admin Access</div>
-            <div style="font-size:13px;color:var(--text-muted);margin-bottom:1.5rem">Enter the admin password to continue</div>
-            <input type="password" id="sa-password" placeholder="Admin password" style="width:100%;padding:10px 14px;border:1.5px solid var(--border);border-radius:8px;font-size:14px;margin-bottom:10px;outline:none;background:var(--card-bg);color:var(--text)" onkeydown="if(event.key==='Enter')checkAdminPass()" />
-            <div id="sa-error" style="color:#dc2626;font-size:12px;margin-bottom:8px;display:none">Incorrect password</div>
-            <button class="btn btn-primary" style="width:100%" onclick="checkAdminPass()">Unlock Dashboard</button>
-          </div>
-        </div>
-      </div>
-      <div id="sa-content" style="display:none">
+      <div id="sa-content">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1.5rem">
           <div>
             <div style="font-size:20px;font-weight:600">🛡️ Super Admin Panel</div>

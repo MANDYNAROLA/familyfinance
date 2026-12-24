@@ -112,7 +112,7 @@
   <!-- Firebase -->
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
-    import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, GoogleAuthProvider, signInWithPopup, onAuthStateChanged, updateProfile } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+    import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, GoogleAuthProvider, signInWithPopup, onAuthStateChanged, updateProfile, deleteUser } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
     import { getDatabase, ref, set, get, push, onValue } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
 
     // ── PASTE YOUR FIREBASE CONFIG HERE ──────────────────────────
@@ -132,10 +132,13 @@
     const db = getDatabase(app);
 
     // Redirect if already logged in
+    let signingIn = false; // sign-in and sign-up handlers do their own redirect
     onAuthStateChanged(auth, async (user) => {
-      if (user) {
-        const snap = await get(ref(db, `users/${user.uid}`));
-        if (snap.exists()) window.location.href = 'dashboard.html';
+      if (user && !signingIn) {
+        try {
+          const snap = await get(ref(db, `users/${user.uid}`));
+          if (snap.exists()) window.location.href = 'dashboard.html';
+        } catch (e) { showError('login', 'Signed in, but your data could not be loaded. Please try again later.'); }
       }
     });
 
@@ -171,16 +174,19 @@
       if (!email || !pass) return showError('login', 'Please fill in all fields.');
       setLoading('login', true);
       try {
+        signingIn = true;
         await signInWithEmailAndPassword(auth, email, pass);
         window.location.href = 'dashboard.html';
       } catch(e) {
+        signingIn = false;
         setLoading('login', false);
-        showError('login', 'Invalid email or password.');
+        showError('login', e.code === 'auth/network-request-failed' ? 'No connection. Try again.' : e.code === 'auth/too-many-requests' ? 'Too many attempts. Try again later.' : 'Invalid email or password.');
       }
     };
 
     window.handleGoogleLogin = async () => {
       try {
+        signingIn = true;
         const provider = new GoogleAuthProvider();
         const result = await signInWithPopup(auth, provider);
         const user = result.user;
@@ -191,7 +197,11 @@
           await set(ref(db, `users/${user.uid}`), { name: user.displayName, email: user.email, role: 'admin', familyId, joinedAt: Date.now() });
         }
         window.location.href = 'dashboard.html';
-      } catch(e) { showError('login', 'Google sign-in failed.'); }
+      } catch(e) {
+        signingIn = false;
+        if (e.code === 'auth/popup-closed-by-user' || e.code === 'auth/cancelled-popup-request') return;
+        showError('login', e.code === 'auth/unauthorized-domain' ? 'Google sign-in is not enabled for this website yet. Use email and password.' : 'Google sign-in failed.');
+      }
     };
 
     window.handleSignup = async () => {
@@ -202,6 +212,7 @@
       if (pass.length < 6) return showError('signup', 'Password must be at least 6 characters.');
       setLoading('signup', true);
       try {
+        signingIn = true;
         const cred = await createUserWithEmailAndPassword(auth, email, pass);
         await updateProfile(cred.user, { displayName: name });
         const uid = cred.user.uid;
@@ -217,11 +228,12 @@
           const famSnap = await get(ref(db, 'families'));
           let foundFamilyId = null;
           famSnap.forEach(child => { if (child.val().inviteCode === code) foundFamilyId = child.key; });
-          if (!foundFamilyId) { setLoading('signup', false); return showError('signup', 'Invalid invite code.'); }
+          if (!code || !foundFamilyId) { await deleteUser(cred.user); signingIn = false; setLoading('signup', false); return showError('signup', 'Invalid invite code.'); }
           await set(ref(db, `users/${uid}`), { name, email, role: 'child', familyId: foundFamilyId, joinedAt: Date.now() });
         }
         window.location.href = 'dashboard.html';
       } catch(e) {
+        signingIn = false;
         setLoading('signup', false);
         showError('signup', e.code === 'auth/email-already-in-use' ? 'Email already in use.' : 'Signup failed. Try again.');
       }
