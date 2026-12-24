@@ -113,7 +113,7 @@
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
     import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, GoogleAuthProvider, signInWithPopup, onAuthStateChanged, updateProfile, deleteUser } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
-    import { getDatabase, ref, set, get, push, onValue } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
+    import { getDatabase, ref, set, get, push, query, orderByChild, equalTo } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
 
     // ── PASTE YOUR FIREBASE CONFIG HERE ──────────────────────────
     const firebaseConfig = {
@@ -225,11 +225,13 @@
           await set(ref(db, `users/${uid}`), { name, email, role: 'admin', familyId, joinedAt: Date.now() });
         } else {
           const code = document.getElementById('signup-invite').value.trim().toUpperCase();
-          const famSnap = await get(ref(db, 'families'));
           let foundFamilyId = null;
-          famSnap.forEach(child => { if (child.val().inviteCode === code) foundFamilyId = child.key; });
+          if (code) {
+            const famSnap = await get(query(ref(db, 'families'), orderByChild('inviteCode'), equalTo(code)));
+            famSnap.forEach(child => { foundFamilyId = child.key; });
+          }
           if (!code || !foundFamilyId) { await deleteUser(cred.user); signingIn = false; setLoading('signup', false); return showError('signup', 'Invalid invite code.'); }
-          await set(ref(db, `users/${uid}`), { name, email, role: 'child', familyId: foundFamilyId, joinedAt: Date.now() });
+          await set(ref(db, `users/${uid}`), { name, email, role: 'child', familyId: foundFamilyId, joinCode: code, joinedAt: Date.now() });
         }
         window.location.href = 'dashboard.html';
       } catch(e) {
